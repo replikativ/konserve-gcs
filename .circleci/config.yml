@@ -62,7 +62,7 @@ jobs:
       - run:
           name: run emulator compliance tests
           command: |
-            clojure -M:test -e "(require '[clojure.test :as t] 'konserve-gcs.emulator-test)(let [{:keys [fail error]} (t/run-tests 'konserve-gcs.emulator-test)](when (or (pos? fail) (pos? error)) (System/exit 1)))"
+            clojure -M:test -e "(require '[clojure.test :as t] 'konserve-gcs.emulator-test 'konserve-gcs.gc-test)(let [{:keys [fail error]} (t/run-tests 'konserve-gcs.emulator-test 'konserve-gcs.gc-test)](when (or (pos? fail) (pos? error)) (System/exit 1)))"
 
 workflows:
   build-test-and-deploy:
