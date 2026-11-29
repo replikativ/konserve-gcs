@@ -26,7 +26,8 @@
             Storage$CopyRequest
             CopyWriter
             StorageException
-            StorageOptions]))
+            StorageOptions
+            StorageRetryStrategy]))
 
 (def ^:dynamic *default-bucket* "konserve")
 (def ^:dynamic *output-stream-buffer-size* (* 1024 1024))
@@ -427,6 +428,15 @@
 
 (defn- build-client ^Storage [{:keys [project-id host]}]
   (let [builder (StorageOptions/newBuilder)]
+    ;; Google's default strategy retries only calls it can prove are safe to
+    ;; repeat: idempotent ones, and conditional ones once a generation
+    ;; precondition is set. The backup copy of an overwrite is a rewrite with no
+    ;; precondition, so a single 503 failed the write for good (and datahike's
+    ;; writer treats that as fatal). The calls this backing makes without a
+    ;; precondition are harmless to repeat: the same bytes to the same key, a
+    ;; copy to the same backup key, a delete (a repeat finds nothing and returns
+    ;; false). So retry everything.
+    (.setStorageRetryStrategy builder (StorageRetryStrategy/getUniformStorageRetryStrategy))
     (when project-id
       (.setProjectId builder project-id))
     (when host
