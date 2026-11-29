@@ -4,6 +4,18 @@ All notable, user-visible changes to konserve-gcs are documented here.
 
 ## Unreleased
 
+### Changed
+- **Storage clients are shared, and a store no longer closes its client.** Every
+  `store-exists?`, `create-store`, `connect-store` and `delete-store` call built
+  its own `Storage` client; `connect-store` through `konserve.store` built two and
+  closed neither until release. `cloud-storage-client` now returns one shared
+  client per `:project-id` and `:host`, as konserve-s3 does per endpoint.
+  `release` and `delete-store` used to close the store's client, including one
+  the caller had passed in under `:client`, which then failed under every other
+  store using it (a sibling store, or a reconnect). They no longer close anything.
+  Call `konserve-gcs.core/shutdown-clients!` on process exit to close the shared
+  clients; a client you pass in is yours to close.
+
 ### Fixed
 - **A transient Google 5xx no longer fails a write for good.** Every overwrite
   first copies the old object to `<key>.backup` with a server-side rewrite. The
@@ -13,7 +25,7 @@ All notable, user-visible changes to konserve-gcs are documented here.
   attempt (`Unretryable error (attempts: 1, maxAttempts: 6)`). In a Datahike
   server that failure shut the writer down for good. The client now uses the
   uniform retry strategy, so these calls retry within Google's retry budget.
-  Copying one object to the same backup key twice is harmless.
+  The calls this backing makes without a precondition are harmless to repeat.
 - **Connecting to a store works with current konserve again.** The GCS backing
   did not implement `-store-exists?`, which konserve now probes on every connect
   (konserve#179). Creating or opening any store failed with
