@@ -35,6 +35,14 @@ All notable, user-visible changes to konserve-gcs are documented here.
   the store's marker object, the same one `store-exists?` uses.
 
 ### Added
+- **Paged GC sweeps and batch deletion.** The GCS backing implements konserve's
+  key pages and non-atomic batch deletion (konserve#196), so `konserve.gc/sweep!`
+  reads key metadata one GCS list page at a time (`:page-size`, the page token as
+  cursor) instead of listing every key first, and deletes through GCS batch
+  requests of up to 100 objects instead of one request per object. A missing
+  object counts as deleted; a per-object failure is retried when transient
+  (408, 429, 5xx) up to `*batch-delete-attempts*` times and then reported in
+  `:failed`; a failed batch request throws. Requires konserve `0.9.407`+.
 - **Read-miss-safe reads (one object fetch, no metadata probe).** The GCS backing
   implements konserve's `PReadMissSafe` and its read path throws
   `store-key-not-found-ex` on a genuine 404. On a konserve that supports the marker
@@ -43,6 +51,7 @@ All notable, user-visible changes to konserve-gcs are documented here.
   it too. Requires konserve `0.9.354`+.
 
 ### Changed
+- konserve `0.9.394` → `0.9.407`.
 - konserve `0.9.342` → `0.9.354`.
 - konserve `0.9.376` → `0.9.394`.
 - **Logging: switched from `taoensso.timbre` to `org.replikativ/logging`** — the

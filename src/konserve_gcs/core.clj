@@ -26,8 +26,10 @@
             Storage$CopyRequest
             CopyWriter
             StorageException
+            StorageBatch
             StorageOptions
-            StorageRetryStrategy]))
+            StorageRetryStrategy]
+           [com.google.cloud BatchResult]))
 
 (def ^:dynamic *default-bucket* "konserve")
 (def ^:dynamic *output-stream-buffer-size* (* 1024 1024))
@@ -323,17 +325,116 @@
            (str/ends-with? k ".ksv.new")
            (str/ends-with? k ".ksv.backup"))))
 
+(defn- store-list-options
+  "The listing options of a store's folder: its direct children only. `-keys`
+   and `-key-page-blobs` both use these, so a paged scan enumerates exactly the
+   objects a full listing does."
+  ^"[Lcom.google.cloud.storage.Storage$BlobListOption;"
+  [store-path extra-opts]
+  (into-array Storage$BlobListOption
+              (concat [(Storage$BlobListOption/includeFolders true)
+                       (Storage$BlobListOption/delimiter "/")
+                       (Storage$BlobListOption/prefix (str store-path "/"))]
+                      extra-opts)))
+
+(defn- store-keys
+  "The store keys among a store's blob names, relative to the store path."
+  [store-path names]
+  (->> names
+       (filter (partial store-key? store-path))
+       ;; remove store-id prefix
+       (map #(subs % (inc (count store-path))))))
+
 (defn list-objects
   [^Storage client ^String bucket store-path]
   (let [^Bucket bucket (.get client bucket no-bucket-get-opts)
-        opts [(Storage$BlobListOption/pageSize 100)
-              (Storage$BlobListOption/includeFolders true)
-              (Storage$BlobListOption/delimiter "/")
-              (Storage$BlobListOption/prefix (str store-path "/"))]
-        ^"[Lcom.google.cloud.storage.Storage$BlobListOption;"
-        list-opts (into-array Storage$BlobListOption opts)
-        ^Page blobs (.list bucket list-opts)]
+        ^Page blobs (.list bucket (store-list-options
+                                   store-path [(Storage$BlobListOption/pageSize 100)]))]
     (seq (.iterateAll blobs))))
+
+(defn list-key-page
+  "One page of a store's keys: the same objects `-keys` lists, at most `limit`
+   of them, as {:keys [store-key ...] :cursor next-page-token-or-nil}.
+
+   One GCS list request. `cursor` is GCS's page token, nil for the first page.
+   GCS counts objects and folder prefixes together against `maxResults`, and
+   the folder prefixes and foreign objects are dropped here, so a page may hold
+   fewer keys than `limit`, or none, and still not be the last."
+  [^Storage client ^String bucket store-path cursor limit]
+  (let [^Page page (.list client bucket
+                          (store-list-options
+                           store-path
+                           (cond-> [(Storage$BlobListOption/pageSize (long limit))]
+                             cursor (conj (Storage$BlobListOption/pageToken ^String cursor)))))]
+    {:keys (vec (store-keys store-path (blob-names (.getValues page))))
+     :cursor (when (.hasNextPage page) (.getNextPageToken page))}))
+
+(def ^:const batch-delete-max-calls
+  "Calls per GCS batch request. The JSON API accepts at most 100."
+  100)
+
+(def ^:dynamic *batch-delete-attempts*
+  "How often one key is sent before a retryable per-object failure is reported
+   in `:failed`. The client's retry strategy does not cover the calls inside a
+   batch request, so this is their only retry."
+  3)
+
+(def ^:private retryable-codes
+  "Per-object statuses worth sending again: timeouts, throttling, server errors."
+  #{408 429 500 502 503 504})
+
+(defn submit-delete-batch
+  "Delete `store-keys` (at most `batch-delete-max-calls`) in ONE GCS batch
+   request. Returns {store-key outcome}: true when the object was deleted, false
+   when it did not exist, or the StorageException of a per-object failure.
+
+   A failure of the batch request itself (connection, authentication, a 5xx for
+   the whole request) throws: its outcome is unknown, and the caller cannot tell
+   which deletes ran."
+  [^Storage client bucket store-path store-keys]
+  (let [^StorageBatch batch (.batch client)
+        results (mapv (fn [k] [k (.delete batch (blob-id bucket store-path k) no-blob-source-opts)])
+                      store-keys)]
+    (.submit batch)
+    (into {}
+          (map (fn [[k ^BatchResult r]]
+                 [k (if (.completed r)
+                      (try (.get r) (catch StorageException e e))
+                      (StorageException. 0 "The batch reply has no response for this object."))]))
+          results)))
+
+(defn batch-delete-blobs
+  "Delete `store-keys` with GCS batch requests of at most
+   `batch-delete-max-calls` calls, returning {:deleted #{...} :failed {k e}}.
+
+   `submit` is `submit-delete-batch` partially applied: one chunk in, one
+   outcome map out. A deleted object and a missing one both count as deleted.
+   A per-object failure with a retryable status is sent again, up to
+   `*batch-delete-attempts*` times in all, then reported in `:failed` with its
+   exception, as are all other per-object failures. Every requested key ends up
+   in exactly one category. A failed batch request throws."
+  [submit store-keys]
+  (loop [pending (vec (distinct store-keys))
+         attempt 1
+         acc {:deleted #{} :failed {}}]
+    (if (empty? pending)
+      acc
+      (let [outcomes (into {} (mapcat submit) (partition-all batch-delete-max-calls pending))
+            outcome  (fn [k] (get outcomes k (StorageException. 0 "No outcome was returned for this object.")))
+            failure? (fn [k] (instance? Throwable (outcome k)))
+            retry?   (fn [k] (and (failure? k)
+                                  (< attempt *batch-delete-attempts*)
+                                  (instance? StorageException (outcome k))
+                                  (contains? retryable-codes (.getCode ^StorageException (outcome k)))))
+            retry    (filterv retry? pending)
+            acc      (-> acc
+                         (update :deleted into (remove failure?) pending)
+                         (update :failed into (comp (filter failure?) (remove retry?)
+                                                    (map (fn [k] [k (outcome k)])))
+                                 pending))]
+        (when (seq retry)
+          (Thread/sleep (long (* 100 (bit-shift-left 1 (dec attempt))))))
+        (recur retry (inc attempt) acc)))))
 
 (extend-protocol PBackingLock
   Boolean
@@ -405,12 +506,29 @@
   (-keys [_ env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try-
-                 (let [blobs (list-objects client bucket store-path)
-                       keys (blob-names blobs)]
-                   (->> keys
-                        (filter (partial store-key? store-path))
-               ;; remove store-id prefix
-                        (map #(subs % (inc (count store-path))))))))))
+                 (store-keys store-path (blob-names (list-objects client bucket store-path))))))
+
+  ;; konserve's paged GC sweep reads one page of key metadata at a time
+  ;; (konserve#196) instead of listing every key first: one GCS list request
+  ;; per page, the page token as the cursor.
+  impl/PKeyPageBackingStore
+  (-key-page-blobs [_ cursor env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try-
+                 (let [limit (:limit env 1000)]
+                   (when-not (pos-int? limit)
+                     (throw (ex-info "A key page limit must be a positive integer."
+                                     {:type :konserve.gcs/invalid-page-limit :limit limit})))
+                   (list-key-page client bucket store-path cursor limit)))))
+
+  ;; Non-atomic deletion through GCS batch requests: up to 100 deletes in one
+  ;; HTTP request. This backing has no atomic multi-delete for konserve to fall
+  ;; back on, so without it a sweep deletes one object per request.
+  impl/PBatchDeleteBackingStore
+  (-batch-delete-blobs [_ store-keys env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try-
+                 (batch-delete-blobs #(submit-delete-batch client bucket store-path %) store-keys)))))
 
 ;; GCS reads are read-miss-safe: -create-blob only constructs a CloudStorageBlob
 ;; (no side effect / no materialization), and -read-header throws
