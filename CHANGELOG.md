@@ -46,7 +46,8 @@ All notable, user-visible changes to konserve-gcs are documented here.
   reported in `:failed`, and a batch request that fails every time throws. A
   reply that does not answer every call is not attributed, since the client
   pairs answers with calls by position. A gRPC client, which has no batch
-  requests, deletes one object per request. Requires konserve `0.9.407`+.
+  requests, deletes one object per request; there, only a definite refusal (4xx)
+  is a per-object failure, and anything else throws once retries are spent. Requires konserve `0.9.407`+.
 - **Read-miss-safe reads (one object fetch, no metadata probe).** The GCS backing
   implements konserve's `PReadMissSafe` and its read path throws
   `store-key-not-found-ex` on a genuine 404. On a konserve that supports the marker

@@ -298,3 +298,24 @@
             (is (seq @batches) "deleted through batch requests")
             (is (every? #(<= % 2) @batches) "in batches of the sweep's batch size")
             (is (= (count unreachable) (reduce + @batches)))))))))
+
+(deftest without-batch-requests-a-transport-failure-throws
+  (let [calls (atom 0)
+        client (fn [code]
+                 (reify Storage
+                   (batch [_] (throw (UnsupportedOperationException. "batch() is HTTP only")))
+                   (^boolean delete [_ ^BlobId _id ^"[Lcom.google.cloud.storage.Storage$BlobSourceOption;" _opts]
+                     (swap! calls inc)
+                     (throw (StorageException. (int code) "from the transport or the server")))))]
+    (testing "a 503 or a dropped connection is not attributed to the object: retried, then thrown"
+      (doseq [code [503 0]]
+        (reset! calls 0)
+        (is (thrown? StorageException
+                     (gcs/batch-delete-blobs #(gcs/submit-delete-batch (client code) "b" "store" %) ["a.ksv"])))
+        (is (= gcs/*batch-delete-attempts* @calls))))
+    (testing "a definite refusal of the object is a per-object failure"
+      (reset! calls 0)
+      (let [result (gcs/batch-delete-blobs #(gcs/submit-delete-batch (client 403) "b" "store" %) ["a.ksv"])]
+        (is (= #{} (:deleted result)))
+        (is (= 403 (.getCode ^StorageException (get-in result [:failed "a.ksv"]))))
+        (is (= 1 @calls))))))

@@ -396,12 +396,21 @@
 (defn- delete-each
   "Delete `store-keys` with one request each, for a client that has no batch
    requests (`.batch` is HTTP-only; a gRPC client throws). Same outcomes as
-   `submit-delete-batch`."
+   `submit-delete-batch`.
+
+   One request per object leaves no batch reply to tell a refusal of THIS
+   object from a failed transport, so only a definite refusal (a 4xx other than
+   408 and 429) is a per-object failure. Anything else throws, as a failed
+   batch request does: `batch-delete-blobs` sends the chunk again and throws
+   once its attempts are spent."
   [^Storage client bucket store-path store-keys]
   (into {}
         (map (fn [k]
                [k (try (.delete client (blob-id bucket store-path k) no-blob-source-opts)
-                       (catch StorageException e e))]))
+                       (catch StorageException e
+                         (if (and (<= 400 (.getCode e) 499) (not (retryable-codes (.getCode e))))
+                           e
+                           (throw e))))]))
         store-keys))
 
 (defn submit-delete-batch
@@ -484,7 +493,11 @@
   [env f]
   (if (:sync? env)
     (f)
-    (a/thread (try (f) (catch Throwable e e)))))
+    (a/thread (try (f)
+                   (catch Exception e e)
+                   ;; `<?-` rethrows an Exception it takes from a channel; wrap
+                   ;; anything else so it is not taken for a result.
+                   (catch Throwable e (ex-info (str "Error in a GCS call: " e) {:type ::error} e))))))
 
 (extend-protocol PBackingLock
   Boolean
