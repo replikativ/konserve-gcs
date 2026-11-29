@@ -6,6 +6,7 @@
             [konserve.utils :refer [async+sync *default-sync-translation*]]
             [konserve.store :as store]
             [clojure.string :as str]
+            [clojure.core.async :as a]
             [superv.async :refer [go-try- <?-]]
             [replikativ.logging :as log])
   (:import [java.io ByteArrayInputStream ByteArrayOutputStream]
@@ -373,35 +374,67 @@
   "Calls per GCS batch request. The JSON API accepts at most 100."
   100)
 
+;; A delete is idempotent: sending one again deletes an object that is still
+;; there, and finds nothing (404, counted as deleted) where the first attempt
+;; already succeeded. That is what makes every retry below safe.
+
 (def ^:dynamic *batch-delete-attempts*
-  "How often one key is sent before a retryable per-object failure is reported
-   in `:failed`. The client's retry strategy does not cover the calls inside a
-   batch request, so this is their only retry."
+  "How often a key is sent before a retryable failure is reported. Covers both a
+   failed batch request and per-object failures: the client's retry strategy
+   applies to neither, as batch requests bypass it, so this is their only retry."
   3)
 
 (def ^:private retryable-codes
   "Per-object statuses worth sending again: timeouts, throttling, server errors."
   #{408 429 500 502 503 504})
 
+(defn- unanswered
+  "The outcome of a delete whose result cannot be known. Retried."
+  [msg cause]
+  (ex-info msg {:type ::unanswered} cause))
+
+(defn- delete-each
+  "Delete `store-keys` with one request each, for a client that has no batch
+   requests (`.batch` is HTTP-only; a gRPC client throws). Same outcomes as
+   `submit-delete-batch`."
+  [^Storage client bucket store-path store-keys]
+  (into {}
+        (map (fn [k]
+               [k (try (.delete client (blob-id bucket store-path k) no-blob-source-opts)
+                       (catch StorageException e e))]))
+        store-keys))
+
 (defn submit-delete-batch
   "Delete `store-keys` (at most `batch-delete-max-calls`) in ONE GCS batch
    request. Returns {store-key outcome}: true when the object was deleted, false
-   when it did not exist, or the StorageException of a per-object failure.
+   when it did not exist, or an exception: the StorageException of a per-object
+   failure, or an unanswered marker when the reply cannot be attributed.
 
-   A failure of the batch request itself (connection, authentication, a 5xx for
-   the whole request) throws: its outcome is unknown, and the caller cannot tell
-   which deletes ran."
+   A failure of the batch request itself throws; its outcome is unknown."
   [^Storage client bucket store-path store-keys]
-  (let [^StorageBatch batch (.batch client)
-        results (mapv (fn [k] [k (.delete batch (blob-id bucket store-path k) no-blob-source-opts)])
-                      store-keys)]
-    (.submit batch)
-    (into {}
-          (map (fn [[k ^BatchResult r]]
-                 [k (if (.completed r)
-                      (try (.get r) (catch StorageException e e))
-                      (StorageException. 0 "The batch reply has no response for this object."))]))
-          results)))
+  (if-let [^StorageBatch batch (try (.batch client)
+                                    (catch UnsupportedOperationException _ nil))]
+    (let [results (mapv (fn [k] [k (.delete batch (blob-id bucket store-path k) no-blob-source-opts)])
+                        store-keys)]
+      (.submit batch)
+      (if (every? (fn [[_ ^BatchResult r]] (.completed r)) results)
+        (into {}
+              (map (fn [[k ^BatchResult r]] [k (try (.get r) (catch StorageException e e))]))
+              results)
+        ;; The client matches the parts of a reply to the calls BY POSITION, not
+        ;; by Content-ID. With a part missing, a later call's response lands on an
+        ;; earlier call, so not one outcome in this reply can be trusted: a key
+        ;; could be reported deleted that is still there. Treat the whole chunk
+        ;; as unanswered.
+        (let [e (unanswered "The batch reply did not answer every call; no outcome in it can be attributed."
+                            nil)]
+          (zipmap store-keys (repeat e)))))
+    (delete-each client bucket store-path store-keys)))
+
+(defn- retryable? [e]
+  (or (= ::unanswered (:type (ex-data e)))
+      (and (instance? StorageException e)
+           (contains? retryable-codes (.getCode ^StorageException e)))))
 
 (defn batch-delete-blobs
   "Delete `store-keys` with GCS batch requests of at most
@@ -409,23 +442,30 @@
 
    `submit` is `submit-delete-batch` partially applied: one chunk in, one
    outcome map out. A deleted object and a missing one both count as deleted.
-   A per-object failure with a retryable status is sent again, up to
-   `*batch-delete-attempts*` times in all, then reported in `:failed` with its
-   exception, as are all other per-object failures. Every requested key ends up
-   in exactly one category. A failed batch request throws."
+   A retryable per-object failure, an unanswered call, and a failed batch
+   request are sent again, up to `*batch-delete-attempts*` times in all. What
+   still fails then is reported in `:failed` with its exception, except a batch
+   request that fails on its last attempt, which throws. Every requested key
+   ends up in exactly one category, and none is reported deleted unless GCS
+   said so."
   [submit store-keys]
   (loop [pending (vec (distinct store-keys))
          attempt 1
          acc {:deleted #{} :failed {}}]
     (if (empty? pending)
       acc
-      (let [outcomes (into {} (mapcat submit) (partition-all batch-delete-max-calls pending))
-            outcome  (fn [k] (get outcomes k (StorageException. 0 "No outcome was returned for this object.")))
+      (let [last?    (>= attempt *batch-delete-attempts*)
+            outcomes (into {}
+                           (mapcat (fn [chunk]
+                                     (try (submit chunk)
+                                          (catch Exception e
+                                            (if last?
+                                              (throw e)
+                                              (zipmap chunk (repeat (unanswered "The batch request failed." e))))))))
+                           (partition-all batch-delete-max-calls pending))
+            outcome  (fn [k] (get outcomes k (unanswered "No outcome was returned for this object." nil)))
             failure? (fn [k] (instance? Throwable (outcome k)))
-            retry?   (fn [k] (and (failure? k)
-                                  (< attempt *batch-delete-attempts*)
-                                  (instance? StorageException (outcome k))
-                                  (contains? retryable-codes (.getCode ^StorageException (outcome k)))))
+            retry?   (fn [k] (and (not last?) (failure? k) (retryable? (outcome k))))
             retry    (filterv retry? pending)
             acc      (-> acc
                          (update :deleted into (remove failure?) pending)
@@ -435,6 +475,16 @@
         (when (seq retry)
           (Thread/sleep (long (* 100 (bit-shift-left 1 (dec attempt))))))
         (recur retry (inc attempt) acc)))))
+
+(defn- blocking
+  "Run blocking `f` in the caller's mode: directly when sync, otherwise on a
+   thread of its own, so GCS calls and retry pauses do not hold one of
+   core.async's few dispatch threads. The channel carries the result or the
+   exception, which `<?-` rethrows."
+  [env f]
+  (if (:sync? env)
+    (f)
+    (a/thread (try (f) (catch Throwable e e)))))
 
 (extend-protocol PBackingLock
   Boolean
@@ -513,22 +563,22 @@
   ;; per page, the page token as the cursor.
   impl/PKeyPageBackingStore
   (-key-page-blobs [_ cursor env]
-    (async+sync (:sync? env) *default-sync-translation*
-                (go-try-
-                 (let [limit (:limit env 1000)]
-                   (when-not (pos-int? limit)
-                     (throw (ex-info "A key page limit must be a positive integer."
-                                     {:type :konserve.gcs/invalid-page-limit :limit limit})))
-                   (list-key-page client bucket store-path cursor limit)))))
+    (blocking env
+              (fn []
+                (let [limit (:limit env 1000)]
+                  (when-not (pos-int? limit)
+                    (throw (ex-info "A key page limit must be a positive integer."
+                                    {:type :konserve.gcs/invalid-page-limit :limit limit})))
+                  (list-key-page client bucket store-path cursor limit)))))
 
   ;; Non-atomic deletion through GCS batch requests: up to 100 deletes in one
   ;; HTTP request. This backing has no atomic multi-delete for konserve to fall
-  ;; back on, so without it a sweep deletes one object per request.
+  ;; back on, so without it a sweep deletes one object per request. A client
+  ;; without batch requests (gRPC) deletes one object per request here too.
   impl/PBatchDeleteBackingStore
   (-batch-delete-blobs [_ store-keys env]
-    (async+sync (:sync? env) *default-sync-translation*
-                (go-try-
-                 (batch-delete-blobs #(submit-delete-batch client bucket store-path %) store-keys)))))
+    (blocking env #(batch-delete-blobs (fn [chunk] (submit-delete-batch client bucket store-path chunk))
+                                       store-keys))))
 
 ;; GCS reads are read-miss-safe: -create-blob only constructs a CloudStorageBlob
 ;; (no side effect / no materialization), and -read-header throws

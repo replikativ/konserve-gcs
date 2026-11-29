@@ -9,9 +9,14 @@
             [konserve.gc :as gc]
             [konserve.store :as store]
             [konserve.impl.storage-layout :as sl]
-            [konserve-gcs.core :as gcs])
+            [konserve-gcs.core :as gcs]
+            [clojure.string :as str])
   (:import [java.util Date UUID]
-           [com.google.cloud.storage StorageException]))
+           [com.google.api.client.testing.http MockHttpTransport$Builder MockLowLevelHttpResponse]
+           [com.google.auth.http HttpTransportFactory]
+           [com.google.cloud NoCredentials]
+           [com.google.cloud.http HttpTransportOptions]
+           [com.google.cloud.storage BlobId Storage StorageException StorageOptions]))
 
 (def emulator-spec
   {:location "US-EAST1"
@@ -167,14 +172,101 @@
                                          (map str (range 250)))]
       (is (= [100 100 50] @chunks))
       (is (= 250 (count (:deleted result))))))
-  (testing "a failed batch request throws rather than report anything"
-    (is (thrown? StorageException
-                 (gcs/batch-delete-blobs (fn [_] (throw (StorageException. 503 "connection reset")))
-                                         ["a"]))))
-  (testing "a key the batch reply says nothing about is failed, not deleted"
-    (let [result (gcs/batch-delete-blobs (fn [_] {"a" true}) ["a" "b"])]
+  (testing "a failed batch request is sent again; deletes are idempotent"
+    (let [calls (atom 0)
+          result (gcs/batch-delete-blobs (fn [chunk]
+                                           (if (= 1 (swap! calls inc))
+                                             (throw (StorageException. 0 "connection reset"))
+                                             (zipmap chunk (repeat false))))
+                                         ["a" "b"])]
+      (is (= {:deleted #{"a" "b"} :failed {}} result))
+      (is (= 2 @calls))))
+  (testing "a batch request that fails on every attempt throws rather than report anything"
+    (let [calls (atom 0)]
+      (is (thrown? StorageException
+                   (gcs/batch-delete-blobs (fn [_] (swap! calls inc) (throw (StorageException. 401 "unauthorized")))
+                                           ["a"])))
+      (is (= gcs/*batch-delete-attempts* @calls))))
+  (testing "a key the batch reply says nothing about is sent again, then failed, never deleted"
+    (let [attempts (atom {})
+          result (gcs/batch-delete-blobs (fn [chunk]
+                                           (doseq [k chunk] (swap! attempts update k (fnil inc 0)))
+                                           {"a" true})
+                                         ["a" "b"])]
       (is (= #{"a"} (:deleted result)))
-      (is (contains? (:failed result) "b")))))
+      (is (contains? (:failed result) "b"))
+      (is (= gcs/*batch-delete-attempts* (get @attempts "b"))))))
+
+;; A GCS client whose HTTP transport answers every request with `reply`, so the
+;; client's own parsing of a batch reply is exercised without a server.
+(defn- mock-client [^String reply]
+  (let [boundary "batch_konserve"
+        response (doto (MockLowLevelHttpResponse.)
+                   (.setStatusCode 200)
+                   (.setContentType (str "multipart/mixed; boundary=" boundary))
+                   (.setContent (str/replace reply "BOUNDARY" boundary)))
+        transport (.build (doto (MockHttpTransport$Builder.)
+                            (.setLowLevelHttpResponse response)))]
+    (.getService
+     (.build
+      (doto (StorageOptions/newBuilder)
+        (.setProjectId "test-project")
+        (.setHost "http://gcs.invalid")
+        (.setCredentials (NoCredentials/getInstance))
+        (.setTransportOptions
+         (.build (doto (HttpTransportOptions/newBuilder)
+                   (.setHttpTransportFactory (reify HttpTransportFactory
+                                               (create [_] transport)))))))))))
+
+(defn- part [content-id status-line & [body]]
+  (str "--BOUNDARY\r\n"
+       "Content-Type: application/http\r\n"
+       "Content-ID: <response-" content-id ">\r\n\r\n"
+       status-line "\r\n"
+       (if body
+         (str "Content-Type: application/json\r\nContent-Length: " (count body) "\r\n\r\n" body "\r\n")
+         "Content-Length: 0\r\n\r\n")))
+
+(deftest a-batch-reply-is-attributed-only-when-complete
+  (testing "a complete reply: deleted, not found, and a per-object failure"
+    (let [client (mock-client (str (part 1 "HTTP/1.1 204 No Content")
+                                   (part 2 "HTTP/1.1 404 Not Found"
+                                         "{\"error\":{\"code\":404,\"message\":\"No such object\"}}")
+                                   (part 3 "HTTP/1.1 403 Forbidden"
+                                         "{\"error\":{\"code\":403,\"message\":\"denied\"}}")
+                                   "--BOUNDARY--\r\n"))
+          outcome (gcs/submit-delete-batch client "b" "store" ["a.ksv" "b.ksv" "c.ksv"])]
+      (is (true? (get outcome "a.ksv")))
+      (is (false? (get outcome "b.ksv")))
+      (is (= 403 (.getCode ^StorageException (get outcome "c.ksv"))))))
+  (testing "a reply missing a part: the client pairs parts with calls by position,
+            so the one 204 would land on the FIRST key, whichever call it answered.
+            No key may be reported deleted."
+    (let [reply (str (part 2 "HTTP/1.1 204 No Content") "--BOUNDARY--\r\n")
+          outcome (gcs/submit-delete-batch (mock-client reply) "b" "store" ["a.ksv" "b.ksv"])]
+      (is (= #{"a.ksv" "b.ksv"} (set (keys outcome))))
+      (is (every? #(instance? Throwable %) (vals outcome)))
+      ;; a mock answers once: its reply body is a stream
+      (let [client (mock-client reply)
+            result (binding [gcs/*batch-delete-attempts* 1]
+                     (gcs/batch-delete-blobs #(gcs/submit-delete-batch client "b" "store" %)
+                                             ["a.ksv" "b.ksv"]))]
+        (is (= #{} (:deleted result)))
+        (is (= #{"a.ksv" "b.ksv"} (set (keys (:failed result)))))))))
+
+(deftest a-client-without-batch-requests-deletes-one-by-one
+  (with-store
+    (fn [spec st]
+      (let [^Storage real (gcs/cloud-storage-client spec)
+            ;; a gRPC client: `.batch` is HTTP-only and throws
+            grpc-like (reify Storage
+                        (batch [_] (throw (UnsupportedOperationException. "batch() is HTTP only")))
+                        (^boolean delete [_ ^BlobId id ^"[Lcom.google.cloud.storage.Storage$BlobSourceOption;" opts]
+                          (.delete real id opts)))]
+        (raw-write! spec "here.ksv")
+        (is (= {"here.ksv" true "gone.ksv" false}
+               (gcs/submit-delete-batch grpc-like (:bucket spec) (:store-path spec) ["here.ksv" "gone.ksv"])))
+        (is (empty? (sl/-keys (:backing st) {:sync? true})))))))
 
 (deftest sweep-pages-and-batch-deletes
   (doseq [sync? [true false]]

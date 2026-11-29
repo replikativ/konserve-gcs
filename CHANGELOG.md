@@ -40,9 +40,13 @@ All notable, user-visible changes to konserve-gcs are documented here.
   reads key metadata one GCS list page at a time (`:page-size`, the page token as
   cursor) instead of listing every key first, and deletes through GCS batch
   requests of up to 100 objects instead of one request per object. A missing
-  object counts as deleted; a per-object failure is retried when transient
-  (408, 429, 5xx) up to `*batch-delete-attempts*` times and then reported in
-  `:failed`; a failed batch request throws. Requires konserve `0.9.407`+.
+  object counts as deleted. A transient per-object failure (408, 429, 5xx), an
+  unanswered call, and a failed batch request are retried up to
+  `*batch-delete-attempts*` times (deletes are idempotent); what still fails is
+  reported in `:failed`, and a batch request that fails every time throws. A
+  reply that does not answer every call is not attributed, since the client
+  pairs answers with calls by position. A gRPC client, which has no batch
+  requests, deletes one object per request. Requires konserve `0.9.407`+.
 - **Read-miss-safe reads (one object fetch, no metadata probe).** The GCS backing
   implements konserve's `PReadMissSafe` and its read path throws
   `store-key-not-found-ex` on a genuine 404. On a konserve that supports the marker
