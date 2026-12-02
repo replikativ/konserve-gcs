@@ -6,7 +6,7 @@
         ;; native TLS libraries for every platform to every consumer. Version
         ;; 2.53.3+ explicitly supports running without the gRPC classes.
         com.google.cloud/google-cloud-storage
-        {:mvn/version "2.69.0"
+        {:mvn/version "2.79.0"
          :exclusions [com.google.cloud/google-cloud-core-grpc
                       com.google.api/gax-grpc
                       com.google.api.grpc/grpc-google-cloud-storage-v2
@@ -27,25 +27,25 @@
                       io.grpc/grpc-util
                       io.grpc/grpc-stub
                       org.conscrypt/conscrypt-openjdk-uber]}
-        org.replikativ/konserve                 {:mvn/version "0.9.407"
+        org.replikativ/konserve                 {:mvn/version "0.9.414"
                                                  :exclusions [com.github.pkpkpk/cljs-node-io
                                                               com.github.pkpkpk/fress
                                                               fress/fress
                                                               org.clojure/clojurescript
                                                               org.clojars.mmb90/cljs-cache]}
-        org.replikativ/superv.async             {:mvn/version "0.3.50"}
+        org.replikativ/superv.async             {:mvn/version "0.3.56"}
         org.replikativ/logging                  {:mvn/version "0.1.3"}}
  :aliases
  {:dev
   {:extra-paths ["test"]
    :extra-deps {
-                com.github.pkpkpk/fress {:mvn/version "0.4.312"
+                com.github.pkpkpk/fress {:mvn/version "0.4.317"
                                          :exclusions [org.clojure/clojurescript]}
                 lambdaisland/kaocha {:mvn/version "1.60.977"}}}
   :test
   {:extra-paths ["test"]
    :extra-deps {
-                com.github.pkpkpk/fress {:mvn/version "0.4.312"
+                com.github.pkpkpk/fress {:mvn/version "0.4.317"
                                          :exclusions [org.clojure/clojurescript]}
                 lambdaisland/kaocha {:mvn/version "1.60.977"}}}
   :format {:extra-deps {cljfmt/cljfmt {:mvn/version "0.7.0"}}
