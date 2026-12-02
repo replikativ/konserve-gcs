@@ -7,7 +7,7 @@ All notable, user-visible changes to konserve-gcs are documented here.
 ### Security
 - **google-cloud-storage 2.69.0 → 2.79.0**, which moves its Guava, Jackson and
   OpenTelemetry dependencies past their published advisories.
-- konserve 0.9.414, superv.async 0.3.56.
+- konserve 0.9.415, superv.async 0.3.56.
 
 ### Changed
 - **Storage clients are shared, and a store no longer closes its client.** Every
