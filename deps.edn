@@ -27,12 +27,12 @@
                       io.grpc/grpc-util
                       io.grpc/grpc-stub
                       org.conscrypt/conscrypt-openjdk-uber]}
-        org.replikativ/konserve                 {:mvn/version "0.9.415"
+        org.replikativ/konserve                 {:mvn/version "0.9.417"
                                                  :exclusions [com.github.pkpkpk/cljs-node-io
                                                               com.github.pkpkpk/fress
                                                               fress/fress
                                                               org.clojure/clojurescript
-                                                              org.clojars.mmb90/cljs-cache]}
+                                                              com.github.pkpkpk/cljs-cache]}
         org.replikativ/superv.async             {:mvn/version "0.3.56"}
         org.replikativ/logging                  {:mvn/version "0.1.3"}}
  :aliases
