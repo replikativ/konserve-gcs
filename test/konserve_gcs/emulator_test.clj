@@ -9,6 +9,7 @@
             [konserve.impl.storage-layout :as sl]
             [konserve-gcs.core :as gcs]
             [konserve.core :as k]
+            [konserve.secret :as secret]
             [konserve.store :as store])
   (:import [java.util UUID]))
 
@@ -259,3 +260,22 @@
     (let [before (gcs/cloud-storage-client emulator-spec)]
       (gcs/shutdown-clients!)
       (is (not (identical? before (gcs/cloud-storage-client emulator-spec)))))))
+
+(deftest wrapped-encryption-through-store-api
+  (let [id (random-uuid)
+        opts {:sync? true}
+        key (secret/secret (apply str (repeat 64 "a")))
+        spec (assoc (assoc emulator-spec :backend :gcs :id id :store-path (str id))
+                    :config {:encoding {:encryptor {:type :aes-gcm :key key}}})]
+    (try
+      (let [created (store/create-store spec opts)]
+        (try
+          (is (= key (get-in created [:config :encryptor :key])))
+          (k/assoc created :example 42 opts)
+          (finally (store/release-store spec created opts))))
+      (let [connected (store/connect-store spec opts)]
+        (try
+          (is (= key (get-in connected [:config :encryptor :key])))
+          (is (= 42 (k/get connected :example nil opts)))
+          (finally (store/release-store spec connected opts))))
+      (finally (store/delete-store spec opts)))))
