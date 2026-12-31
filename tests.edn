@@ -1,7 +1,8 @@
 #kaocha/v1
 {:tests [{:id :emulator
           :test-paths ["test"]
-          :ns-patterns ["konserve-gcs.emulator-test" "konserve-gcs.gc-test"]}
+          :ns-patterns ["konserve-gcs.emulator-test" "konserve-gcs.gc-test"
+                        "konserve-gcs.conditional-delete-test"]}
          {:id :cloud
           :test-paths ["test"]
           :ns-patterns ["konserve-gcs.core-test"]}]

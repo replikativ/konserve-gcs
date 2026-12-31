@@ -23,7 +23,8 @@ docker-compose up -d
 echo "==> Waiting for emulator to be ready..."
 max_attempts=30
 attempt=0
-until docker-compose exec -T fake-gcs wget -q --spider http://localhost:4443/storage/v1/b 2>/dev/null; do
+until docker-compose exec -T fake-gcs wget -q --spider http://localhost:4443/storage/v1/b 2>/dev/null &&
+      (echo > /dev/tcp/localhost/9000) 2>/dev/null; do
     attempt=$((attempt + 1))
     if [ $attempt -ge $max_attempts ]; then
         echo "ERROR: Emulator failed to start after $max_attempts attempts"

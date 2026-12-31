@@ -40,6 +40,13 @@ All notable, user-visible changes to konserve-gcs are documented here.
   the store's marker object, the same one `store-exists?` uses.
 
 ### Added
+- **Conditional deletes (`k/dissoc` with `:expected-revision`).** The delete carries
+  `ifGenerationMatch` with the object's generation. `konserve.gc/sweep!` uses it: a
+  key rewritten after it was listed is kept, and each key with a revision is deleted
+  on its own instead of in a batch. Offered on `*.googleapis.com`; an emulator may
+  ignore the precondition on a delete (fake-gcs-server 1.56.1 does), so any other
+  host needs `:conditional-delete? true` in the spec. The bucket record no longer
+  has a `generation-cache` field. Requires konserve `0.9.429`.
 - **Paged GC sweeps and batch deletion.** The GCS backing implements konserve's
   key pages and non-atomic batch deletion (konserve#196), so `konserve.gc/sweep!`
   reads key metadata one GCS list page at a time (`:page-size`, the page token as
