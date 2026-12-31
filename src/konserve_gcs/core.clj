@@ -619,32 +619,9 @@
 (extend-type CloudStorageBucket
   PReadMissSafe)
 
-;; A bucket whose service evaluates `ifGenerationMatch` on a delete. konserve asks
-;; for the capability by the type of the backing, so it needs a type of its own.
-(defrecord ConditionalDeleteCloudStorageBucket [client location bucket store-path])
-
-(defmacro ^:private delegate-to-cloud-storage-bucket
-  "Implement `protocols` for ConditionalDeleteCloudStorageBucket with those of
-   CloudStorageBucket."
-  [& protocols]
-  `(extend-type ConditionalDeleteCloudStorageBucket
-     ~@(mapcat (fn [protocol]
-                 (let [{:keys [sigs var]} @(resolve protocol)
-                       protocol-ns (-> var meta :ns ns-name str)]
-                   (cons protocol
-                         (for [{:keys [name arglists]} (vals sigs)
-                               :let [[this & args] (mapv #(gensym (str %)) (first arglists))]]
-                           `(~name [~this ~@args]
-                                   (~(symbol protocol-ns (str name))
-                                    (map->CloudStorageBucket ~this) ~@args))))))
-               protocols)))
-
-(delegate-to-cloud-storage-bucket protocols/PSelfConditionalWrite protocols/PConditionalWrite
-                                  impl/PBackingStore PReadMissSafe
-                                  impl/PKeyPageBackingStore impl/PBatchDeleteBackingStore)
-
-(extend-type ConditionalDeleteCloudStorageBucket
+(extend-type CloudStorageBucket
   impl/PConditionalDeleteBackingStore
+  (-conditional-delete? [this] (true? (:conditional-delete? this)))
   (-delete-blob-if-unchanged [{:keys [client bucket store-path]} blob-key env]
     (async+sync (:sync? env) *default-sync-translation*
                 (go-try-
@@ -747,8 +724,8 @@
 
 (defn- bucket-backing [spec]
   (let [client (cloud-storage-client spec)]
-    ((if (conditional-delete? client spec) ->ConditionalDeleteCloudStorageBucket ->CloudStorageBucket)
-     client (:location spec) (:bucket spec) (spec->store-path spec))))
+    (assoc (->CloudStorageBucket client (:location spec) (:bucket spec) (spec->store-path spec))
+           :conditional-delete? (conditional-delete? client spec))))
 
 (defn connect-store [spec & {:keys [opts config] :as params}]
   (assert (string? (:bucket spec)))

@@ -46,7 +46,7 @@ All notable, user-visible changes to konserve-gcs are documented here.
   on its own instead of in a batch. Offered on `*.googleapis.com`; an emulator may
   ignore the precondition on a delete (fake-gcs-server 1.56.1 does), so any other
   host needs `:conditional-delete? true` in the spec. The bucket record no longer
-  has a `generation-cache` field. Requires konserve `0.9.429`.
+  has a `generation-cache` field. Requires konserve `0.9.430`.
 - **Paged GC sweeps and batch deletion.** The GCS backing implements konserve's
   key pages and non-atomic batch deletion (konserve#196), so `konserve.gc/sweep!`
   reads key metadata one GCS list page at a time (`:page-size`, the page token as
