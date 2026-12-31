@@ -95,8 +95,8 @@
 
 (deftest only-a-service-known-to-honour-the-condition-claims-it
   (let [claims? (fn [spec]
-                  (satisfies? sl/PConditionalDeleteBackingStore
-                              (#'gcs/bucket-backing (merge {:project-id "p" :bucket "b" :store-path "s"} spec))))]
+                  (sl/-conditional-delete?
+                   (#'gcs/bucket-backing (merge {:project-id "p" :bucket "b" :store-path "s"} spec))))]
     (is (claims? {}) "Google Cloud Storage")
     (is (claims? {:host "https://storage.us-central1.rep.googleapis.com"}))
     (is (not (claims? {:conditional-delete? false})))
