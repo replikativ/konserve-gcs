@@ -52,17 +52,21 @@ jobs:
       - image: clojure:temurin-21-tools-deps
       - image: fsouza/fake-gcs-server
         command: -scheme http -port 4443
+      # evaluates `ifGenerationMatch` on a delete, which fake-gcs-server ignores;
+      # listens on :9000
+      - image: gcr.io/cloud-devrel-public-resources/storage-testbench:v0.67.0
     steps:
       - checkout
       - run:
-          name: wait for fake-gcs-server on :4443
+          name: wait for fake-gcs-server on :4443 and storage-testbench on :9000
           command: |
-            for i in $(seq 1 60); do (echo > /dev/tcp/localhost/4443) 2>/dev/null && exit 0; sleep 1; done
-            echo "fake-gcs-server did not come up on :4443"; exit 1
+            up() { (echo > /dev/tcp/localhost/$1) 2>/dev/null; }
+            for i in $(seq 1 60); do up 4443 && up 9000 && exit 0; sleep 1; done
+            echo "fake-gcs-server or storage-testbench did not come up"; exit 1
       - run:
           name: run emulator compliance tests
           command: |
-            clojure -M:test -e "(require '[clojure.test :as t] 'konserve-gcs.emulator-test 'konserve-gcs.gc-test)(let [{:keys [fail error]} (t/run-tests 'konserve-gcs.emulator-test 'konserve-gcs.gc-test)](when (or (pos? fail) (pos? error)) (System/exit 1)))"
+            clojure -M:test -e "(require '[clojure.test :as t] 'konserve-gcs.emulator-test 'konserve-gcs.gc-test 'konserve-gcs.conditional-delete-test)(let [{:keys [fail error]} (t/run-tests 'konserve-gcs.emulator-test 'konserve-gcs.gc-test 'konserve-gcs.conditional-delete-test)](when (or (pos? fail) (pos? error)) (System/exit 1)))"
 
 workflows:
   build-test-and-deploy:

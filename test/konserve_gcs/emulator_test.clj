@@ -171,8 +171,7 @@
                     (gcs/->CloudStorageBucket (gcs/cloud-storage-client emulator-spec)
                                               (:location emulator-spec)
                                               (:bucket emulator-spec)
-                                              store-path
-                                              (atom {})))]
+                                              store-path))]
       (try (store/delete-store spec {:sync? true}) (catch Exception _))
       (is (false? (sl/-store-exists? (backing "backing-exists-test") {:sync? true})))
       (let [s (store/create-store spec {:sync? true})]

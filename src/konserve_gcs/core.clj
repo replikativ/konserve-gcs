@@ -10,6 +10,7 @@
             [superv.async :refer [go-try- <?-]]
             [replikativ.logging :as log])
   (:import [java.io ByteArrayInputStream ByteArrayOutputStream]
+           [java.net URI]
            [java.util Arrays]
            [com.google.api.gax.paging Page]
            [com.google.cloud.storage Blob
@@ -142,9 +143,9 @@
                        baos (ByteArrayOutputStream. *output-stream-buffer-size*)
               ;; The generation read for this key. `-sync` runs on a DIFFERENT blob
               ;; record than the read did — `update-blob` creates its own — so it
-              ;; comes from the bucket-wide cache that `-read-header` fills.
-                       current-generation (when-let [cache (:generation-cache bucket-store)]
-                                            (get @cache blob-key))
+              ;; comes from the operation's `:fence-cell`, which `-read-header`
+              ;; fills.
+                       current-generation (some-> (:fence-cell env) deref)
                        expected-revision (:expected-revision env)]
                    (if (and header meta value)
                      (do
@@ -183,10 +184,7 @@
                            (write-blob client bid bytes)))
                        (.close baos)
                        (reset! data {})
-                       (reset! generation nil)
-              ;; Clear generation from cache after successful write
-                       (when-let [cache (:generation-cache bucket-store)]
-                         (swap! cache dissoc blob-key)))
+                       (reset! generation nil))
                      (throw (ex-info "Updating a row is only possible if header, meta and value are set." {:data @data})))))))
   (-close [_ env]
     (if (:sync? env) nil (go-try- nil)))
@@ -228,11 +226,10 @@
                        :else
                        (do
                          (reset! fetched-object (:data response))
-            ;; Store generation in bucket's cache for later use
-                         (when (:generation response)
-                           (reset! generation (:generation response))
-                           (when-let [cache (:generation-cache bucket-store)]
-                             (swap! cache assoc blob-key (:generation response))))))))
+                         (reset! generation (:generation response))
+            ;; Hand the generation to the conditional write or delete that this
+            ;; read belongs to.
+                         (some-> (:fence-cell env) (reset! (:generation response)))))))
                  (Arrays/copyOfRange ^bytes @fetched-object (int 0) (int impl/header-size)))))
   (-read-meta [_ meta-size env]
     (async+sync (:sync? env) *default-sync-translation*
@@ -276,6 +273,27 @@
       ;; Return false if blob not found (404)
       (if (= 404 (.getCode e))
         false
+        (throw e)))))
+
+(defn delete-blob-conditional
+  "Delete the object only if its generation is still `expected-generation`.
+   Returns `:deleted`, `:changed`, or `:absent` when GCS reports the object as gone.
+
+   When the client retries a request whose answer was lost, the first try may have
+   deleted the object; that answers `:absent` too.
+
+   Only for a service that evaluates the precondition on a delete (see
+   `conditional-delete?`): one that ignores it deletes whatever is there."
+  [^Storage client ^BlobId blob-id expected-generation]
+  (try
+    (let [^"[Lcom.google.cloud.storage.Storage$BlobSourceOption;"
+          opts (into-array Storage$BlobSourceOption
+                           [(Storage$BlobSourceOption/generationMatch (long expected-generation))])]
+      ;; false is GCS's 404
+      (if (.delete client blob-id opts) :deleted :absent))
+    (catch StorageException e
+      (if (= 412 (.getCode e))
+        :changed
         (throw e)))))
 
 (defn delete-many-blobs
@@ -508,7 +526,7 @@
 ;; `store-exists?` and the `-store-exists?` of the backing both look for it.
 (def ^:private store-marker-key ".konserve-store-metadata")
 
-(defrecord CloudStorageBucket [client location bucket store-path generation-cache]
+(defrecord CloudStorageBucket [client location bucket store-path]
   ;; GCS evaluates the precondition — `ifGenerationMatch`, checked by GCS itself —
   ;; so konserve adds no mechanism of its own: no sidecar blob, no lock it would
   ;; take. Declared rather than inferred from the domain, since how far a
@@ -601,6 +619,50 @@
 (extend-type CloudStorageBucket
   PReadMissSafe)
 
+;; A bucket whose service evaluates `ifGenerationMatch` on a delete. konserve asks
+;; for the capability by the type of the backing, so it needs a type of its own.
+(defrecord ConditionalDeleteCloudStorageBucket [client location bucket store-path])
+
+(defmacro ^:private delegate-to-cloud-storage-bucket
+  "Implement `protocols` for ConditionalDeleteCloudStorageBucket with those of
+   CloudStorageBucket."
+  [& protocols]
+  `(extend-type ConditionalDeleteCloudStorageBucket
+     ~@(mapcat (fn [protocol]
+                 (let [{:keys [sigs var]} @(resolve protocol)
+                       protocol-ns (-> var meta :ns ns-name str)]
+                   (cons protocol
+                         (for [{:keys [name arglists]} (vals sigs)
+                               :let [[this & args] (mapv #(gensym (str %)) (first arglists))]]
+                           `(~name [~this ~@args]
+                                   (~(symbol protocol-ns (str name))
+                                    (map->CloudStorageBucket ~this) ~@args))))))
+               protocols)))
+
+(delegate-to-cloud-storage-bucket protocols/PSelfConditionalWrite protocols/PConditionalWrite
+                                  impl/PBackingStore PReadMissSafe
+                                  impl/PKeyPageBackingStore impl/PBatchDeleteBackingStore)
+
+(extend-type ConditionalDeleteCloudStorageBucket
+  impl/PConditionalDeleteBackingStore
+  (-delete-blob-if-unchanged [{:keys [client bucket store-path]} blob-key env]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try-
+                 (let [generation @(:fence-cell env)
+                       _ (when-not generation
+                           (throw (ex-info (str "Cannot honour :expected-revision: no generation was read "
+                                                "for this key, so the delete cannot be made conditional.")
+                                           {:type :konserve/conditional-write-unsupported
+                                            :key  blob-key})))
+                       result (delete-blob-conditional client (blob-id bucket store-path blob-key) generation)]
+                   (when-not (= :deleted result)
+                     (throw (ex-info (str "Conditional delete rejected: the stored generation is not "
+                                          "the one this delete was derived from.")
+                                     (cond-> {:type     :konserve/revision-mismatch
+                                              :key      blob-key
+                                              :expected (:expected-revision env)}
+                                       (= :absent result) (assoc :actual absent))))))))))
+
 (comment
   {:bucket   "konserve-demo"
    ;;:project-id optional
@@ -672,12 +734,26 @@
   (or store-path store-id
       (throw (Exception. "expected store path in store-spec as :store-path or :store-id"))))
 
+(defn- conditional-delete?
+  "Does the service behind `client` evaluate `ifGenerationMatch` on a delete?
+   Google Cloud Storage does. An emulator may ignore it and delete whatever is there
+   (fake-gcs-server 1.56.1 does), so for any other host the caller has to say so
+   with `:conditional-delete? true` in the spec."
+  [^Storage client spec]
+  (if-some [claim (:conditional-delete? spec)]
+    claim
+    (boolean (some-> (.getHost ^StorageOptions (.getOptions client))
+                     URI. .getHost (str/ends-with? ".googleapis.com")))))
+
+(defn- bucket-backing [spec]
+  (let [client (cloud-storage-client spec)]
+    ((if (conditional-delete? client spec) ->ConditionalDeleteCloudStorageBucket ->CloudStorageBucket)
+     client (:location spec) (:bucket spec) (spec->store-path spec))))
+
 (defn connect-store [spec & {:keys [opts config] :as params}]
   (assert (string? (:bucket spec)))
   (assert (string? (:location spec)))
-  (let [client (cloud-storage-client spec)
-        store-path (spec->store-path spec)
-        backing (CloudStorageBucket. client (:location spec) (:bucket spec) store-path (atom {}))
+  (let [backing (bucket-backing spec)
         ;; Merge spec config and params config with defaults
         merged-config (merge {:sync-blob? true
                               :in-place? true
@@ -720,8 +796,7 @@
   (assert (string? (:location spec)))
   (assert (string? (or (:store-path spec) (:store-id spec))))
   (let [complete-opts (merge {:sync? true} opts)
-        store-path (spec->store-path spec)
-        backing (CloudStorageBucket. (cloud-storage-client spec) (:location spec) (:bucket spec) store-path (atom {}))]
+        backing (bucket-backing spec)]
     (-delete-store backing complete-opts)))
 
 (defn- ^BlobId marker-blob-id [bucket store-path]

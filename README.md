@@ -91,6 +91,12 @@ This is particularly useful for:
 
 **Note:** Without optimistic locking enabled, concurrent `update-in` calls from different machines may lose updates (last-write-wins). With optimistic locking, all updates are preserved through automatic retry.
 
+### Conditional Deletes
+
+`k/dissoc` with `:expected-revision` deletes a key only if it still has that revision, and `konserve.gc/sweep!` uses this to keep a key that is written again after the sweep listed it. The delete carries GCS's `ifGenerationMatch` precondition, so GCS checks and deletes in one step.
+
+Emulators may ignore the precondition on a delete and delete the object anyway; fake-gcs-server 1.56.1 does. konserve-gcs therefore offers conditional deletes only on `*.googleapis.com` hosts, and `k/conditional-dissoc?` is false elsewhere. Set `:conditional-delete? true` in the config for another host that evaluates the precondition, or `false` to turn the feature off.
+
 ### Notes
 
 Note that you do not need full GCS rights if you manage the bucket outside, i.e.
@@ -111,7 +117,7 @@ See [Google Cloud Authentication documentation](https://cloud.google.com/docs/au
 
 ## Local Development with Emulator
 
-For local development and testing, you can use [fake-gcs-server](https://github.com/fsouza/fake-gcs-server):
+For local development and testing, you can use [fake-gcs-server](https://github.com/fsouza/fake-gcs-server). The tests of conditional deletes use Google's [storage-testbench](https://github.com/googleapis/storage-testbench), which docker-compose starts too:
 
 ```bash
 # Start the emulator

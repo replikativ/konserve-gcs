@@ -9,3 +9,10 @@ services:
       interval: 5s
       timeout: 3s
       retries: 3
+
+  # Google's own test server. It evaluates `ifGenerationMatch` on a delete, which
+  # fake-gcs-server 1.56.1 ignores.
+  testbench:
+    image: gcr.io/cloud-devrel-public-resources/storage-testbench:v0.67.0
+    ports:
+      - "9000:9000"
